@@ -21,10 +21,12 @@ you're done.
 ## Requirements
 
 - Windows with a Wi-Fi adapter, currently connected to a network.
+- Windows 8 / Server 2012 or later (needs PowerShell's NetAdapter/NetTCPIP
+  modules — see v12 fix below). The script checks for this itself and
+  fails with a clear message if it's missing.
 - Administrator privileges. **You must launch this script by right-clicking
   it and choosing "Run as administrator" — see Usage below.**
-- `wmic` available (removed by default on some newer Windows 11 builds,
-  23H2+). If missing, adapter-GUID lookup will fail with a clear error.
+
 
 ## Usage
 
@@ -80,6 +82,41 @@ either (cmd.exe intercepts it with its own "Terminate batch job (Y/N)?"
 prompt — answering Y kills the process before revert code runs). Revert
 only fires reliably on a normal keypress at the prompt above.
 
+## If the script dies and Wi-Fi won't turn back on
+
+The script briefly disables and re-enables your Wi-Fi adapter twice
+(once to apply the new MAC, once to revert it). If it's killed in that
+narrow window — window closed, Ctrl+C, power loss — the adapter can be
+left switched off at the OS level, which looks like "my Wi-Fi
+disappeared."
+
+Two things guard against this:
+
+- **On every startup**, the script scans for any Wi-Fi adapter that's
+  currently disabled and automatically re-enables it before doing
+  anything else, on the assumption it's leftover from an interrupted
+  run. You'll see a `[!] Found a disabled Wi-Fi adapter... re-enabling
+  it` message if this fires.
+- **On any failure**, the script forces the adapter back on before it
+  prints the failure message and exits.
+
+If you ever hit the **"Terminate batch job (Y/N)?"** prompt (from
+pressing Ctrl+C), answer **N**, not Y — that lets the script keep
+running and reach its own cleanup/re-enable code. Answering Y kills it
+instantly, which is the one scenario neither safeguard above can catch
+mid-command.
+
+**Manual emergency fix**, if you ever end up with no Wi-Fi and don't
+want to wait for the script's self-heal: open an elevated Command
+Prompt (Start → search `cmd` → right-click → Run as administrator) and
+run:
+```
+netsh interface set interface "Wi-Fi" admin=enable
+```
+Replace `"Wi-Fi"` with your adapter's actual name if it's different —
+check via `netsh interface show interface`. You can also just re-enable
+it from Settings → Network & Internet, or Device Manager.
+
 ## Debug log
 
 Each run writes `ScrambledMesh-debug-log.txt` next to the script,
@@ -129,6 +166,67 @@ shown in the console.
   isn't elevated, it fails immediately with an explicit on-screen
   instruction instead of trying (and possibly failing silently) to
   elevate itself.
+- **v10 (drop wmic):** Adapter GUID lookup previously shelled out to
+  `wmic nic where ... get GUID`. `wmic` is deprecated and removed by
+  default starting with Windows 11 23H2+, so on those builds this step
+  failed outright with `'wmic' is not recognized...`. Replaced it with
+  PowerShell's `Get-NetAdapter -Name '<adapter>' | .InterfaceGuid`,
+  which returns the same GUID format and is present on every currently
+  supported Windows version.
+- **v11 (adapter safety net):** The script disables and re-enables the
+  Wi-Fi adapter twice (apply + revert). If killed in that window, the
+  adapter could be left disabled indefinitely. Added: (1) a startup
+  scan that finds and auto-re-enables any disabled Wi-Fi adapter before
+  doing anything else, assuming it's leftover from a prior interrupted
+  run, and (2) an unconditional "force admin=enable" in the failure
+  path, so any in-script failure re-enables the adapter before exiting.
+  Also documented that answering "N" (not "Y") to cmd.exe's own
+  "Terminate batch job?" Ctrl+C prompt lets the script reach its
+  cleanup code instead of dying instantly.
+- **v12 (cross-device portability):** Fixed the underlying reason a
+  second machine failed differently than the first. Two changes:
+  - **Preflight check.** The script now verifies PowerShell exists, the
+    `Get-NetAdapter` cmdlet is available (needs Windows 8/Server 2012+),
+    and the Wireless AutoConfig service (`WlanSvc`) is installed and
+    running — *before* touching any network settings. Each failure mode
+    gets a specific, actionable message instead of a confusing crash
+    three steps later.
+  - **Removed locale-dependent text parsing.** Adapter detection and
+    the original-config snapshot used to scrape English-only labels out
+    of `netsh wlan show interfaces` and `netsh interface ip show
+    config` — things like "Name", "State", "connected", "IP Address",
+    "Default Gateway", "DHCP enabled". Those labels (and values like
+    "connected") are **localized** on non-English Windows installs, so
+    the exact same script silently found nothing on a machine set to,
+    say, French or Spanish display language — no error, just empty
+    variables and a downstream failure that looked unrelated. Replaced
+    all of it with PowerShell's `Get-NetAdapter` / `Get-NetIPConfiguration`
+    / `Get-NetIPInterface` / `Get-DnsClientServerAddress`, whose property
+    names and enum values (`Up`, `Enabled`, `Disabled`) are the same
+    regardless of display language.
+
+## Known remaining limitations across devices
+
+The v12 fixes cover the most likely cause of "works on my machine, not
+on this other one" — locale/language differences and missing
+PowerShell modules. A few things aren't (and can't easily be) covered:
+
+- **Windows 7 or Server 2008 R2 and older** aren't supported — they
+  predate the PowerShell NetAdapter module this script now relies on.
+  The preflight check will tell you clearly if this is the case.
+- **Multiple Wi-Fi adapters.** If a machine has more than one physical
+  Wi-Fi adapter, the script picks whichever one is `Up` (connected)
+  first; if none are connected, it picks the first one found. It
+  doesn't let you choose between several disconnected adapters.
+- **Locked-down PowerShell execution policy or antivirus/EDR software**
+  that blocks `powershell -Command` entirely (rare, but seen in some
+  managed corporate environments) will still fail — the preflight
+  check will surface this as "PowerShell was not found" or a cmdlet
+  check failure rather than working around it.
+- **Driver-level MAC override support.** Some Wi-Fi chipsets/drivers
+  ignore the `NetworkAddress` registry override entirely. The script
+  writes it and restarts the adapter either way; it doesn't verify the
+  driver actually honored the new MAC.
 
 ## Disclaimer
 
