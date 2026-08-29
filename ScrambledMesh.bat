@@ -1,33 +1,11 @@
 @echo off
 :: ===========================================================================
-:: SELF-ELEVATION
-:: We elevate ourselves via PowerShell instead of relying on right-click >
-:: "Run as Administrator". That path has a well-documented Windows quirk:
-:: Explorer's own elevation can launch the elevated process with its
-:: working directory forced to C:\Windows\System32, which silently breaks
-:: any %~dp0-based path in this script (like the debug log below) even
-:: though the .bat file itself is sitting somewhere else, e.g. Downloads.
-:: Launching our own elevated copy via Start-Process -WorkingDirectory
-:: pins the correct folder explicitly and avoids that entirely.
-:: ===========================================================================
-if /i "%~1"=="__ELEVATED__" (
-    shift
-    goto :afterelevate
-)
-net session >nul 2>&1
-if %errorlevel% neq 0 (
-    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -WorkingDirectory '%~dp0' -ArgumentList '__ELEVATED__ %*' -Verb RunAs"
-    exit /b
-)
-:afterelevate
-
-:: ===========================================================================
 :: DEBUG WRAPPER - keeps the window open no matter what happens, and writes
 :: a full transcript log next to this script so you can see exactly where
 :: it dies even if the window still closes for some other reason.
 :: ===========================================================================
 if /i "%~1"=="__RELAUNCHED__" goto :afterrelaunch
-cmd /k ""%~f0" __ELEVATED__ __RELAUNCHED__ %*"
+cmd /k ""%~f0" __RELAUNCHED__ %*"
 exit /b
 :afterrelaunch
 shift
@@ -44,38 +22,47 @@ call :log "CHECKPOINT A - about to enter Require-admin block"
 
 :: ===========================================================================
 :: Set-NetworkIdentity-WiFi.bat
-:: Auto-detects the connected Wi-Fi adapter, generates a random MAC + random
-:: IP (with collision check), applies both, then reverts to ORIGINAL values
-:: on keypress / Ctrl+C.
+:: Auto-detects the connected Wi-Fi adapter, generates a random MAC, lets
+:: DHCP hand back a real IP lease, applies both, then reverts to ORIGINAL
+:: values on keypress / Ctrl+C.
 :: Created by FD
 ::
 :: Usage:
-::   Just double-click Set-NetworkIdentity-WiFi.bat - it elevates itself
-::   and will prompt for UAC confirmation. Do NOT manually right-click >
-::   "Run as Administrator" - that bypasses our working-directory fix
-::   above and can put you right back in the System32 log-path bug.
+::   Right-click Set-NetworkIdentity-WiFi.bat and choose "Run as
+::   administrator" from the menu. Windows will show a UAC confirmation
+::   prompt - accept it. Do NOT just double-click the file; it will not
+::   elevate itself, and it will refuse to continue without admin rights.
 ::   Set-NetworkIdentity-WiFi.bat [DNS1] [DNS2]
 ::
 :: IMPORTANT LIMITATION:
 ::   Batch scripts cannot detect the console window being closed with the X
 ::   button, and cannot reliably catch Ctrl+C either - cmd.exe intercepts it
-::   with its own "Terminate batch job (Y/N)?" prompt, and answering Y kills
-::   the process before revert code ever runs. Revert only fires reliably on
-::   a normal keypress at the "press any key to REVERT" prompt.
+::   with its own "Terminate batch job (Y/N)?" prompt. If you see that
+::   prompt, answer "N" (not Y) - that lets this script keep running from
+::   where it left off, including any pending adapter re-enable/revert
+::   step. Answering "Y" kills the process immediately and, if that
+::   happens between disabling and re-enabling the adapter, can leave
+::   Wi-Fi switched off until the safety net below catches it on your next
+::   run (or you re-enable it manually - see README). Revert only fires
+::   reliably on a normal keypress at the "press any key to REVERT" prompt.
 :: ===========================================================================
 
 set "SCRIPT_OK=1"
 
-:: --- Require admin ---
+:: --- Require admin (must be launched via right-click > Run as Administrator) ---
 call :log "CHECKPOINT B - inside Require-admin block, before net session"
 net session >nul 2>&1
 call :log "Admin check errorlevel: %errorlevel%"
 if %errorlevel% neq 0 (
     echo.
     echo [FAILED] This script must be run as Administrator.
-    echo          The self-elevation step above should have handled this -
-    echo          if you're seeing this, try double-clicking the script
-    echo          again and accept the UAC prompt when it appears.
+    echo.
+    echo          Close this window, then right-click ScrambledMesh.bat in
+    echo          File Explorer and choose "Run as administrator" from the
+    echo          menu. Accept the UAC prompt when Windows shows it.
+    echo.
+    echo          Just double-clicking the file will NOT work - this script
+    echo          does not elevate itself, by design.
     echo.
     call :log "FAILED: not running as admin."
     pause
@@ -89,8 +76,91 @@ if "%DNS2%"=="" set "DNS2=1.1.1.1"
 
 call :banner
 
+echo Loading...
+echo.
+
+:: ---------------------------------------------------------------------
+:: Step -2: Preflight - confirm this machine actually has what the
+:: script depends on, before touching any network settings. This script
+:: relies on PowerShell's NetAdapter/NetTCPIP modules (not just netsh),
+:: which are standard on Windows 8/Server 2012 and later but can be
+:: missing on Windows 7, locked down by group policy, or absent if
+:: PowerShell itself was removed/blocked.
+:: ---------------------------------------------------------------------
+call :log "CHECKPOINT PREFLIGHT - checking PowerShell + Get-NetAdapter + WlanSvc"
+where powershell >nul 2>&1
+if %errorlevel% neq 0 (
+    echo [FAILED] PowerShell was not found on this machine.
+    echo          This script requires PowerShell for adapter detection and
+    echo          configuration ^(it's standard on all supported Windows
+    echo          versions - if it's missing here, it may be blocked by
+    echo          policy on this device^).
+    call :log "FAILED: powershell.exe not found."
+    set "SCRIPT_OK=0"
+    goto :end_fail
+)
+
+for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "if (Get-Command Get-NetAdapter -ErrorAction SilentlyContinue) { 'OK' } else { 'MISSING' }"`) do set "PFCHECK1=%%V"
+call :log "Get-NetAdapter cmdlet check: [%PFCHECK1%]"
+if not "%PFCHECK1%"=="OK" (
+    echo [FAILED] The Get-NetAdapter PowerShell cmdlet is not available.
+    echo          This usually means an older Windows version ^(the NetAdapter
+    echo          module shipped starting with Windows 8 / Server 2012^). This
+    echo          script isn't compatible with older Windows on this point.
+    call :log "FAILED: Get-NetAdapter cmdlet missing - likely Windows 7 or older, or module disabled."
+    set "SCRIPT_OK=0"
+    goto :end_fail
+)
+
+for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "try { (Get-Service -Name WlanSvc -ErrorAction Stop).Status } catch { 'MISSING' }"`) do set "PFCHECK2=%%V"
+call :log "WlanSvc service check: [%PFCHECK2%]"
+if "%PFCHECK2%"=="MISSING" (
+    echo [FAILED] The Wireless AutoConfig service ^(WlanSvc^) was not found.
+    echo          This usually means this machine has no Wi-Fi hardware/driver
+    echo          recognized by Windows.
+    call :log "FAILED: WlanSvc service does not exist on this machine."
+    set "SCRIPT_OK=0"
+    goto :end_fail
+)
+if not "%PFCHECK2%"=="Running" (
+    echo [FAILED] The Wireless AutoConfig service ^(WlanSvc^) is not running.
+    echo          Current status: %PFCHECK2%
+    echo          Enable it via services.msc ^(Wireless AutoConfig^) and retry.
+    call :log "FAILED: WlanSvc service status was [%PFCHECK2%], not Running."
+    set "SCRIPT_OK=0"
+    goto :end_fail
+)
+call :log "Preflight checks passed."
+
+:: ---------------------------------------------------------------------
+:: Step -1: Safety net - re-enable any Wi-Fi adapter left DISABLED by a
+:: previous run of this script that got killed mid-way (window closed,
+:: Ctrl+C, power loss, etc. between an admin=disable and admin=enable
+:: call). Without this, a crashed run can leave your Wi-Fi permanently
+:: off until someone manually re-enables it in Settings/Device Manager.
+:: ---------------------------------------------------------------------
+call :log "CHECKPOINT SAFETY - scanning for disabled Wi-Fi adapters"
+for /f "usebackq delims=" %%N in (`powershell -NoProfile -Command "Get-NetAdapter -Physical | Where-Object {($_.MediaType -match '802.11') -or ($_.PhysicalMediaType -match '802.11')} | Where-Object {$_.Status -eq 'Disabled'} | ForEach-Object {$_.Name}"`) do (
+    if not "%%N"=="" (
+        echo [!] Found a disabled Wi-Fi adapter: "%%N" - re-enabling it
+        echo     ^(this is almost always leftover from a previous run that
+        echo     didn't finish cleanly^)...
+        call :log "Safety net: re-enabling previously-disabled adapter [%%N]"
+        netsh interface set interface "%%N" admin=enable >nul 2>&1
+        call :log "Safety net admin=enable errorlevel: !errorlevel!"
+        call :sleep 2
+    )
+)
+
 :: ---------------------------------------------------------------------
 :: Step 0: Auto-detect the connected Wi-Fi adapter
+:: NOTE: this used to parse the "Name"/"State" labels out of
+:: `netsh wlan show interfaces` text output. Those labels (and the
+:: "connected" value) are LOCALIZED - on a non-English Windows install
+:: they render as different text (e.g. French "Nom"/"Etat"), silently
+:: breaking detection with no Wi-Fi adapter ever found. Get-NetAdapter's
+:: property names and enum values (Name, Status="Up") are not localized,
+:: so this works the same on every language/region.
 :: ---------------------------------------------------------------------
 echo ------------------------------------------------------------------
 call :typing "[*] Detecting connected Wi-Fi adapter..."
@@ -99,27 +169,22 @@ echo ------------------------------------------------------------------
 set "ADAPTER="
 set "WLANSTATE="
 
-for /f "tokens=2 delims=:" %%A in ('netsh wlan show interfaces ^| findstr /b /c:"    Name"') do (
-    if not defined ADAPTER set "ADAPTER=%%A"
+for /f "usebackq tokens=1,2 delims=|" %%A in (`powershell -NoProfile -Command "$a = Get-NetAdapter -Physical | Where-Object {$_.InterfaceType -eq 71} | Sort-Object {$_.Status -ne 'Up'} | Select-Object -First 1; if ($a) { $a.Name + '|' + $a.Status }"`) do (
+    set "ADAPTER=%%A"
+    set "WLANSTATE=%%B"
 )
-for /f "tokens=2 delims=:" %%A in ('netsh wlan show interfaces ^| findstr /b /c:"    State"') do (
-    if not defined WLANSTATE set "WLANSTATE=%%A"
-)
-
-if defined ADAPTER set "ADAPTER=%ADAPTER:~1%"
-if defined WLANSTATE set "WLANSTATE=%WLANSTATE:~1%"
 
 call :log "Detected ADAPTER=[%ADAPTER%] WLANSTATE=[%WLANSTATE%]"
 
 if not defined ADAPTER (
     echo [FAILED] No Wi-Fi adapter found on this system.
     echo          Make sure a wireless adapter is installed and enabled.
-    call :log "FAILED: no Wi-Fi adapter detected via netsh wlan show interfaces."
+    call :log "FAILED: no physical 802.11 adapter detected via Get-NetAdapter."
     set "SCRIPT_OK=0"
     goto :end_fail
 )
 
-if /i not "%WLANSTATE%"=="connected" (
+if /i not "%WLANSTATE%"=="Up" (
     echo [FAILED] Wi-Fi adapter "%ADAPTER%" was found but is not connected.
     echo          Current state: %WLANSTATE%
     echo          Connect to a Wi-Fi network first, then rerun this script.
@@ -133,6 +198,14 @@ call :sleep 1
 
 :: ---------------------------------------------------------------------
 :: Step 1: Snapshot ORIGINAL config so we can restore it later
+:: NOTE: this used to parse English-only labels ("IP Address", "Default
+:: Gateway", "DHCP enabled", "Subnet Prefix", "Statically Configured
+:: DNS") out of `netsh interface ip show config` text. Those labels are
+:: LOCALIZED on non-English Windows installs, which silently produced
+:: garbage/empty values on another machine. Get-NetIPConfiguration /
+:: Get-NetIPInterface / Get-DnsClientServerAddress return the same
+:: property names and enum values on every language/region, so this one
+:: PowerShell call replaces all of that text-scraping.
 :: ---------------------------------------------------------------------
 echo.
 call :typing "[*] Saving original configuration for later restore..."
@@ -140,75 +213,22 @@ call :typing "[*] Saving original configuration for later restore..."
 set "ORIGIP="
 set "ORIGGW="
 set "ORIGMASK="
-set "ORIGPREFIX="
-set "ORIGPREFIXLINE="
 set "ORIGDHCP="
 set "ORIGDNS="
 
-for /f "tokens=2 delims=:" %%A in ('netsh interface ip show config name^="%ADAPTER%" ^| findstr /i "IP Address"') do (
-    if not defined ORIGIP set "ORIGIP=%%A"
-)
-for /f "tokens=2 delims=:" %%A in ('netsh interface ip show config name^="%ADAPTER%" ^| findstr /i "Default Gateway"') do (
-    if not defined ORIGGW set "ORIGGW=%%A"
-)
-for /f "tokens=2 delims=:" %%A in ('netsh interface ip show config name^="%ADAPTER%" ^| findstr /i "DHCP enabled"') do (
-    set "ORIGDHCP=%%A"
-)
-for /f "tokens=2 delims=:" %%A in ('netsh interface ip show config name^="%ADAPTER%" ^| findstr /i "Subnet Prefix"') do (
-    if not defined ORIGPREFIXLINE set "ORIGPREFIXLINE=%%A"
-)
-for /f "tokens=2 delims=:" %%A in ('netsh interface ip show config name^="%ADAPTER%" ^| findstr /i "Statically Configured DNS"') do (
-    if not defined ORIGDNS set "ORIGDNS=%%A"
+for /f "usebackq tokens=1-5 delims=|" %%A in (`powershell -NoProfile -Command "$ErrorActionPreference='SilentlyContinue'; $ifc = Get-NetIPInterface -InterfaceAlias '%ADAPTER%' -AddressFamily IPv4; $cfg = Get-NetIPConfiguration -InterfaceAlias '%ADAPTER%'; $ipObj = $cfg.IPv4Address | Select-Object -First 1; $ip = $ipObj.IPAddress; $prefix = $ipObj.PrefixLength; $gw = ($cfg.IPv4DefaultGateway | Select-Object -First 1).NextHop; if ($ifc.Dhcp -eq 'Enabled') { $dhcp = 'Yes' } else { $dhcp = 'No' }; $dns = (Get-DnsClientServerAddress -InterfaceAlias '%ADAPTER%' -AddressFamily IPv4).ServerAddresses -join ','; function CidrMask([int]$p) { if ($p -le 0) { return '0.0.0.0' }; $bits = ('1'*$p).PadRight(32,'0'); $o = 0..3 | ForEach-Object { [Convert]::ToByte($bits.Substring($_*8,8),2) }; return ($o -join '.') }; $mask = CidrMask $prefix; Write-Output ($ip+'|'+$mask+'|'+$gw+'|'+$dhcp+'|'+$dns)"`) do (
+    set "ORIGIP=%%A"
+    set "ORIGMASK=%%B"
+    set "ORIGGW=%%C"
+    set "ORIGDHCP=%%D"
+    set "ORIGDNS=%%E"
 )
 
-if defined ORIGIP set "ORIGIP=%ORIGIP: =%"
-if defined ORIGGW set "ORIGGW=%ORIGGW: =%"
-if defined ORIGDHCP set "ORIGDHCP=%ORIGDHCP: =%"
-if defined ORIGDNS set "ORIGDNS=%ORIGDNS: =%"
-
-:: Parse the mask off the "/nn" CIDR prefix (e.g. "192.168.1.0/24 (mask ...)")
-:: instead of the "(mask ...)" text - that label/format isn't consistent
-:: across Windows versions and locales, which was producing a garbage mask.
-:: The "/nn" prefix length is plain numeric and always present.
-:: NOTE: this used to be a single nested block with "delims= (" - a literal
-:: "(" character inside a quoted delims list, nested two levels deep inside
-:: parenthesized IF/FOR blocks. cmd.exe counts parens to find block
-:: boundaries, and that stray "(" (even quoted) was enough to desync the
-:: count, producing "( was unexpected at this time." Flattened here to two
-:: separate, non-nested blocks, and the "(" dropped from delims entirely -
-:: splitting on the space before it is enough to isolate the prefix number.
-set "PFXRAW="
-if defined ORIGPREFIXLINE (
-    for /f "tokens=2 delims=/" %%P in ("%ORIGPREFIXLINE%") do set "PFXRAW=%%P"
-)
-if defined PFXRAW (
-    for /f "tokens=1 delims= " %%Q in ("%PFXRAW%") do set "ORIGPREFIX=%%Q"
-)
-
-if defined ORIGPREFIX (
-    set /a "PFXNUM=ORIGPREFIX"
-) else (
-    set /a "PFXNUM=24"
-)
-if %PFXNUM% lss 0 set /a "PFXNUM=24"
-if %PFXNUM% gtr 32 set /a "PFXNUM=24"
-
-if %PFXNUM%==0 (
-    set "ORIGMASK=0.0.0.0"
-) else (
-    set /a "MASKINT=(-1<<(32-PFXNUM))"
-    set /a "MO1=(MASKINT>>24)&255"
-    set /a "MO2=(MASKINT>>16)&255"
-    set /a "MO3=(MASKINT>>8)&255"
-    set /a "MO4=MASKINT&255"
-    set "ORIGMASK=%MO1%.%MO2%.%MO3%.%MO4%"
-)
-
-call :log "ORIGIP=[%ORIGIP%] ORIGGW=[%ORIGGW%] ORIGMASK=[%ORIGMASK%] ORIGPREFIX=[%ORIGPREFIX%] ORIGDHCP=[%ORIGDHCP%] ORIGDNS=[%ORIGDNS%]"
+call :log "ORIGIP=[%ORIGIP%] ORIGGW=[%ORIGGW%] ORIGMASK=[%ORIGMASK%] ORIGDHCP=[%ORIGDHCP%] ORIGDNS=[%ORIGDNS%]"
 
 if not defined ORIGIP (
     echo [FAILED] Could not read current IP config for "%ADAPTER%".
-    call :log "FAILED: ORIGIP not captured - netsh interface ip show config parsing failed."
+    call :log "FAILED: ORIGIP not captured - Get-NetIPConfiguration query failed."
     set "SCRIPT_OK=0"
     goto :end_fail
 )
@@ -224,18 +244,17 @@ if defined ORIGDNS echo           DNS:     %ORIGDNS%
 set "REGBASE=HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}"
 set "FOUNDKEY="
 
-for /f "tokens=2 delims={}" %%G in ('wmic nic where "NetConnectionID='%ADAPTER%'" get GUID /value ^| find "GUID="') do set "ADAPTERGUID={%%G}"
+for /f "usebackq delims=" %%G in (`powershell -NoProfile -Command "(Get-NetAdapter -Name '%ADAPTER%').InterfaceGuid"`) do set "ADAPTERGUID=%%G"
 
 call :log "ADAPTERGUID=[%ADAPTERGUID%]"
 
 if not defined ADAPTERGUID (
     echo [FAILED] Could not resolve adapter GUID for "%ADAPTER%".
-    echo          NOTE: this uses the deprecated "wmic" tool, which is removed
-    echo          by default on newer Windows 11 builds ^(23H2+^). If wmic is
-    echo          missing, this is almost certainly why.
-    call :log "FAILED: wmic did not return a GUID. Checking if wmic exists..."
-    where wmic >> "%LOGFILE%" 2>&1
-    call :log "where wmic errorlevel: %errorlevel%"
+    echo          This uses PowerShell's Get-NetAdapter cmdlet. If that
+    echo          also failed, PowerShell may be missing/blocked, or the
+    echo          adapter name may not match exactly - check the log.
+    call :log "FAILED: Get-NetAdapter did not return a GUID."
+    powershell -NoProfile -Command "Get-NetAdapter -Name '%ADAPTER%'" >> "%LOGFILE%" 2>&1
     set "SCRIPT_OK=0"
     goto :end_fail
 )
@@ -487,6 +506,11 @@ exit
 
 :end_fail
 call :log "SCRIPT FAILED - see messages above/in this log for the cause."
+if defined ADAPTER (
+    call :log "Failsafe: forcing admin=enable on [%ADAPTER%] before exiting on failure."
+    netsh interface set interface "%ADAPTER%" admin=enable >nul 2>&1
+    call :log "Failsafe admin=enable errorlevel: !errorlevel!"
+)
 echo.
 echo ========================================================================
 echo   RESULT: SCRIPT FAILED - see [FAILED] messages above for the cause.
@@ -504,7 +528,12 @@ exit /b 1
 :banner
 cls
 echo ------------------------------------------------------------------
-echo   ScrambledMesh - Wi-Fi Identity Randomizer  [build: v8-dhcp]
+echo   ScrambledMesh - Wi-Fi Identity Randomizer  [build: v13-loading]
+echo ------------------------------------------------------------------
+echo   NOTE: this briefly disables/re-enables your Wi-Fi adapter twice.
+echo   A short pause with dots is normal - please let it finish. If
+echo   Windows ever shows "Terminate batch job (Y/N)?", answer N, not Y,
+echo   so the script can finish safely instead of leaving Wi-Fi off.
 echo ------------------------------------------------------------------
 echo.
 goto :eof
