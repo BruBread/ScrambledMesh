@@ -1,5 +1,4 @@
 # ScrambledMesh
-made for Aleksa (We will not be controlled)
 
 A Windows batch script that temporarily randomizes your Wi-Fi adapter's
 MAC address, gets a fresh DHCP-assigned IP under that new MAC, then
